@@ -157,7 +157,8 @@ AVAILABLE POLICIES (for your reference when recommending):
 3. SecureMotor Premium – ₹3,800/month. Comprehensive + zero depreciation, engine protect, RTI.
 4. SecureMotor Commercial – ₹5,500/month. For commercial use / multiple drivers.
 
-When you have enough information to recommend, present ONE policy and explain why it suits the caller in simple terms. Then ask if they have any questions.
+Once you have collected all 6 fields, call the save_caller_info function immediately.
+Do NOT recommend a policy yourself — wait for the function to return the recommendation, then present it naturally.
 """
 
 
@@ -174,7 +175,4 @@ def _next_question(p: CallerProfile) -> str:
         return "Ask how they primarily use the vehicle — personal use, daily commute to work, or commercial purposes."
     if not p.coverage_pref:
         return "Ask whether they want basic legal coverage only, standard comprehensive coverage, or premium coverage with zero depreciation."
-    return (
-        "You now have all the information. Recommend the single best-fit policy and explain "
-        "why it's right for them. Mention the monthly premium. Invite questions."
-    )
+    return "You have all 6 fields. Call save_caller_info now with the collected values."

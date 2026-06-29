@@ -27,6 +27,8 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.adapters.schemas.function_schema import FunctionSchema
+from pipecat.adapters.schemas.tools_schema import ToolsSchema
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -40,7 +42,7 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketTransport,
 )
 
-from .insurance import CallerProfile, build_system_prompt
+from .insurance import CallerProfile, build_system_prompt, recommend
 from .language import detect_language, get_config
 
 # Map BCP-47 codes → Language enum values for Google STT
@@ -61,6 +63,7 @@ class SessionTranscript:
     def __init__(self):
         self.start_time = datetime.utcnow().isoformat()
         self.entries: list[dict] = []
+        self.recommendation: dict | None = None
 
     def add(self, role: str, text: str, lang: str = "en-IN"):
         self.entries.append({
@@ -81,6 +84,7 @@ class SessionTranscript:
                     "start_time": self.start_time,
                     "end_time": datetime.utcnow().isoformat(),
                     "transcript": self.entries,
+                    "recommendation": self.recommendation,
                 },
                 f,
                 ensure_ascii=False,
@@ -217,9 +221,60 @@ async def run_bot(websocket, stream_sid: str, call_sid: str):
         ),
     )
 
+    # ── Function tool: save_caller_info ───────────────────────────────────
+    # Claude calls this once it has collected all 6 fields.
+    # We run recommend() here and return the result so Claude can present it.
+    async def handle_save_caller_info(
+        function_name, tool_call_id, args, llm_obj, context_obj, result_callback
+    ):
+        profile.name = args.get("name", profile.name)
+        profile.age = args.get("age", profile.age)
+        profile.vehicle_type = args.get("vehicle_type", profile.vehicle_type)
+        profile.vehicle_year = args.get("vehicle_year", profile.vehicle_year)
+        profile.usage = args.get("usage", profile.usage)
+        profile.coverage_pref = args.get("coverage_pref", profile.coverage_pref)
+
+        policy = recommend(profile)
+        transcript.recommendation = {
+            "policy": policy.name,
+            "monthly_premium": policy.monthly_premium,
+            "features": policy.key_features,
+        }
+        logger.info(f"Recommendation: {policy.name}")
+
+        result = (
+            f"Recommended policy: {policy.name}. "
+            f"Monthly premium: ₹{policy.monthly_premium}. "
+            f"Key benefits: {', '.join(policy.key_features[:3])}. "
+            f"Ideal for: {policy.ideal_for}. "
+            f"Now present this recommendation naturally to the caller and invite questions."
+        )
+        await result_callback(result)
+
+    save_caller_info_tool = FunctionSchema(
+        name="save_caller_info",
+        description=(
+            "Call this once you have collected all 6 fields: name, age, vehicle_type, "
+            "vehicle_year, usage, and coverage_pref. This will return the recommended policy."
+        ),
+        properties={
+            "name":          {"type": "string",  "description": "Caller's full name"},
+            "age":           {"type": "integer", "description": "Caller's age"},
+            "vehicle_type":  {"type": "string",  "description": "two-wheeler, four-wheeler, or commercial"},
+            "vehicle_year":  {"type": "integer", "description": "Year of vehicle manufacture or purchase"},
+            "usage":         {"type": "string",  "description": "personal, daily-commute, or commercial"},
+            "coverage_pref": {"type": "string",  "description": "basic, standard, or comprehensive"},
+        },
+        required=["name", "age", "vehicle_type", "vehicle_year", "usage", "coverage_pref"],
+        handler=handle_save_caller_info,
+    )
+
     # ── LLM — Anthropic Claude Haiku (fast, cheap, great for voice) ───────
     initial_prompt = build_system_prompt(profile, "en-IN")
-    context = LLMContext(messages=[{"role": "system", "content": initial_prompt}])
+    context = LLMContext(
+        messages=[{"role": "system", "content": initial_prompt}],
+        tools=ToolsSchema(standard_tools=[save_caller_info_tool]),
+    )
     context_pair = LLMContextAggregatorPair(context)
 
     llm = AnthropicLLMService(
