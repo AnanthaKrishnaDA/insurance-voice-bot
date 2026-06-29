@@ -5,14 +5,13 @@ Audio flow (Twilio call):
   Twilio MediaStream WebSocket
     → TwilioFrameSerializer (μ-law ↔ PCM)
     → Silero VAD
-    → Deepgram STT  (multilingual with detect_language=true)
-    → LanguageSwitchProcessor  (detects language from text, updates system prompt)
+    → Google Cloud STT V2  (en-IN primary + hi-IN, mr-IN, ta-IN, kn-IN alternatives)
+    → LanguageSwitchProcessor  (detects language, updates TTS voice + system prompt)
     → Anthropic Claude Haiku  (insurance conversation in caller's language)
-    → Deepgram TTS
+    → Google Cloud TTS  (language-matched Indian voice)
     → Twilio MediaStream WebSocket (output)
 """
 
-import asyncio
 import json
 import os
 from datetime import datetime
@@ -20,11 +19,10 @@ from datetime import datetime
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
-    EndFrame,
     Frame,
-    OutputAudioRawFrame,
     TextFrame,
     TranscriptionFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
@@ -34,15 +32,25 @@ from pipecat.processors.aggregators.llm_response_universal import LLMContextAggr
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.services.anthropic.llm import AnthropicLLMService
-from pipecat.services.deepgram.stt import DeepgramSTTService
-from pipecat.services.deepgram.tts import DeepgramTTSService
+from pipecat.services.google.stt import GoogleSTTService
+from pipecat.services.google.tts import GoogleTTSService
+from pipecat.transcriptions.language import Language
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
 
 from .insurance import CallerProfile, build_system_prompt
-from .language import detect_language, get_config, LANG_CONFIGS
+from .language import detect_language, get_config
+
+# Map BCP-47 codes → Language enum values for Google STT
+_LANG_ENUMS = [
+    Language.EN_IN,
+    Language.HI_IN,
+    Language.MR_IN,
+    Language.TA_IN,
+    Language.KN_IN,
+]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -90,10 +98,11 @@ class LanguageSwitchProcessor(FrameProcessor):
     """
     Sits between STT and the user context aggregator.
     On every TranscriptionFrame:
-      1. Detect language from the text via langdetect.
-      2. If language changed, update the system message in LLMContext so Claude
-         responds in the correct language from the next turn onward.
-      3. Log to transcript.
+      1. Detect language from transcribed text via langdetect.
+      2. If language changed:
+           - Push TTSUpdateSettingsFrame to switch the Google TTS voice.
+           - Update the LLMContext system message so Claude responds in the new language.
+      3. Log to session transcript.
     """
 
     def __init__(
@@ -117,13 +126,20 @@ class LanguageSwitchProcessor(FrameProcessor):
             detected = detect_language(text)
 
             if detected != self._lang_state["current"]:
-                logger.info(
-                    f"Language: {self._lang_state['current']} → {detected}"
-                )
+                logger.info(f"Language: {self._lang_state['current']} → {detected}")
                 self._lang_state["current"] = detected
                 self._profile.language = detected
 
-                # Refresh system prompt with new language
+                # Switch TTS voice to match the new language
+                cfg = get_config(detected)
+                await self.push_frame(
+                    TTSUpdateSettingsFrame(
+                        settings=GoogleTTSService.Settings(voice=cfg.tts_voice)
+                    ),
+                    direction,
+                )
+
+                # Refresh system prompt so Claude responds in the detected language
                 new_prompt = build_system_prompt(self._profile, detected)
                 msgs = self._context.messages
                 if msgs and msgs[0]["role"] == "system":
@@ -153,9 +169,7 @@ class AssistantLogger(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if isinstance(frame, TextFrame) and frame.text.strip():
-            self._transcript.add(
-                "assistant", frame.text, self._lang_state["current"]
-            )
+            self._transcript.add("assistant", frame.text, self._lang_state["current"])
         await self.push_frame(frame, direction)
 
 
@@ -169,6 +183,8 @@ async def run_bot(websocket, stream_sid: str, call_sid: str):
     lang_state = {"current": "en-IN"}
     profile = CallerProfile()
     transcript = SessionTranscript()
+
+    creds_path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
 
     # ── Transport ──────────────────────────────────────────────────────────
     serializer = TwilioFrameSerializer(
@@ -190,21 +206,18 @@ async def run_bot(websocket, stream_sid: str, call_sid: str):
         ),
     )
 
-    # ── Deepgram STT — multilingual with auto-detection ────────────────────
-    # nova-2 with language="multi" enables Deepgram's multilingual detection
-    stt = DeepgramSTTService(
-        api_key=os.environ["DEEPGRAM_API_KEY"],
-        encoding="mulaw",
+    # ── Google Cloud STT — all 5 Indian languages, auto-detect ────────────
+    stt = GoogleSTTService(
+        credentials_path=creds_path,
         sample_rate=8000,
-        settings=DeepgramSTTService.Settings(
-            model="nova-2",
-            language="multi",
-            punctuate=True,
-            smart_format=True,
+        settings=GoogleSTTService.Settings(
+            languages=_LANG_ENUMS,
+            model="latest_long",
+            enable_automatic_punctuation=True,
         ),
     )
 
-    # ── LLM (Anthropic Claude Haiku — fast and cheap for voice) ───────────
+    # ── LLM — Anthropic Claude Haiku (fast, cheap, great for voice) ───────
     initial_prompt = build_system_prompt(profile, "en-IN")
     context = LLMContext(messages=[{"role": "system", "content": initial_prompt}])
     context_pair = LLMContextAggregatorPair(context)
@@ -223,11 +236,13 @@ async def run_bot(websocket, stream_sid: str, call_sid: str):
         lang_state=lang_state,
     )
 
-    # ── Deepgram TTS ───────────────────────────────────────────────────────
-    tts = DeepgramTTSService(
-        api_key=os.environ["DEEPGRAM_API_KEY"],
-        voice="aura-asteria-en",   # warm female voice
+    # ── Google Cloud TTS — starts with English, switches voice per language
+    initial_cfg = get_config("en-IN")
+    tts = GoogleTTSService(
+        credentials_path=creds_path,
+        voice_id=initial_cfg.tts_voice,
         sample_rate=8000,
+        settings=GoogleTTSService.Settings(speaking_rate=1.05),
     )
 
     # ── Assistant transcript logger ────────────────────────────────────────
@@ -255,9 +270,8 @@ async def run_bot(websocket, stream_sid: str, call_sid: str):
 
     @transport.event_handler("on_client_connected")
     async def on_connected(t, client):
-        cfg = get_config("en-IN")
         logger.info("Twilio client connected — sending greeting")
-        await task.queue_frame(TextFrame(cfg.greeting))
+        await task.queue_frame(TextFrame(get_config("en-IN").greeting))
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(t, client):
