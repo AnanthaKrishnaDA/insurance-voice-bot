@@ -1,0 +1,12 @@
+version: "3.9"
+
+services:
+  voicebot:
+    build: .
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    volumes:
+      - ./transcripts:/app/transcripts
+    restart: unless-stopped
